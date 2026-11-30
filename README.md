@@ -32,7 +32,10 @@ pip install -r requirements.txt
 python main.py
 ```
 
-Keep yt-dlp up to date (`pip install -U yt-dlp`); YouTube changes often and old versions stop working.
+Keep yt-dlp up to date; YouTube changes often and old versions stop working. The app checks PyPI for a
+newer yt-dlp when it starts and offers to update it for you, and the **Update yt-dlp** button does the
+same at any time. After updating it offers to restart, since the new version is only used from the next
+start. You can also update by hand with `pip install -U yt-dlp`.
 
 ## Usage
 
@@ -64,6 +67,11 @@ Choose the browser you're logged into YouTube with under **Cookies from**. Some 
 cookie database while running; if reading them fails, close the browser or pick another one. Choose
 `none` to download without logging in.
 
+If the login in that browser is out of date, YouTube answers every request with "The page needs to be
+reloaded". The app then carries on without cookies for the rest of the run and says so in the log. To
+use the login again, open YouTube in that browser, check you're still logged in, play a video, and
+close the browser before starting.
+
 ### Rate limits
 
 YouTube blocks IPs that download too much too fast. Keep parallel downloads at 1–3. When you do get
@@ -79,3 +87,4 @@ Items that failed are listed in `failed.txt` in their output folder.
 | `main.py` | Entry point |
 | `gui.py` | Tkinter interface |
 | `downloader.py` | Download engine (no UI code; reports progress through events) |
+| `updater.py` | Checks for and installs yt-dlp updates |

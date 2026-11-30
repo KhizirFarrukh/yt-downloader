@@ -131,6 +131,11 @@ def is_rate_limit(err):
     return '429' in msg or 'Too Many Requests' in msg or 'not a bot' in msg
 
 
+def is_stale_login(err):
+    # YouTube's answer to every request made with out-of-date login cookies
+    return 'page needs to be reloaded' in str(err)
+
+
 def clean_error(err):
     return remove_terminal_sequences(str(err)).removeprefix('ERROR: ').strip()
 
@@ -175,6 +180,8 @@ class Downloader:
         self.emit = emit
         self.stop_requested = threading.Event()
         self.rate_limited = threading.Event()  # Once YouTube blocks us, the remaining items are left for later
+        self.skip_cookies = threading.Event()  # Set once the browser's YouTube login turns out to be stale
+        self._lock = threading.Lock()
         self._local = threading.local()        # Per-thread time of the last progress event
 
     def stop(self):
@@ -201,8 +208,21 @@ class Downloader:
             'retries': 10,
             'fragment_retries': 10,
             'continuedl': True,  # Resume half-finished .part files
-            'cookiesfrombrowser': None if self.opts.cookies == 'none' else (self.opts.cookies,),
+            'cookiesfrombrowser': (self.opts.cookies,) if self.uses_cookies() else None,
         }
+
+    def uses_cookies(self):
+        return self.opts.cookies != 'none' and not self.skip_cookies.is_set()
+
+    def drop_cookies(self):
+        """Continues without the browser's login, which YouTube rejected."""
+        with self._lock:
+            if self.skip_cookies.is_set():
+                return
+            self.skip_cookies.set()
+        self.log(f"Your YouTube login in {self.opts.cookies} looks out of date (YouTube says \"The page needs "
+                 "to be reloaded\"), so the rest is downloaded without it. To use it again, open YouTube in "
+                 f"{self.opts.cookies}, check you're still logged in, play a video, then close the browser.")
 
     def format_opts(self):
         postprocessors = []
@@ -447,12 +467,16 @@ class Downloader:
 
     def try_download(self, video_id, stem):
         """Returns None on success, otherwise the error. Rate-limit errors are raised instead."""
+        with_cookies = self.uses_cookies()
         try:
             self.download(video_id, stem)
             return None
         except DownloadError as err:
             if is_rate_limit(err):
                 raise
+            if with_cookies and is_stale_login(err):
+                self.drop_cookies()
+                return self.try_download(video_id, stem)
             return err
 
     def find_alternative(self, entry):

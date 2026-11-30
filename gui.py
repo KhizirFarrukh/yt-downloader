@@ -8,11 +8,12 @@ import sys
 import threading
 import time
 import tkinter as tk
-from dataclasses import asdict, fields
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
 import downloader as dl
+import updater
 from downloader import (AUDIO_QUALITIES, COOKIE_BROWSERS, VIDEO_QUALITIES, AskRename, Downloader,
                         FileEnded, FileProcessing, FileProgress, FileStarted, Finished, ItemDone, Log,
                         Options, Phase, Started)
@@ -25,6 +26,19 @@ TITLE_CHARS = 70        # Longer titles are cut off in the per-file progress row
 BAR_COLOR = '#06b025'   # Same green as the overall bar
 TROUGH_COLOR = '#e6e6e6'
 SEP = '  ·  '
+
+
+# Results of the yt-dlp update check / update, which run in a worker thread
+@dataclass
+class UpdateChecked:
+    latest: str | None  # None when PyPI couldn't be reached
+    manual: bool        # Asked for with the button, rather than the check at startup
+
+
+@dataclass
+class UpdateDone:
+    ok: bool
+    output: str         # pip's output
 
 
 def fmt_bytes(n):
@@ -187,6 +201,7 @@ class App(tk.Tk):
         self.csv_items = []     # (url, folder) pairs from the loaded CSV
         self.stats = Stats()
         self.inputs = []        # Widgets disabled while a download runs
+        self.updating = False   # pip is installing a new yt-dlp
 
         opts = load_settings()
         self.format_var = tk.StringVar(value=opts.format)
@@ -215,6 +230,7 @@ class App(tk.Tk):
             self.after(200, lambda: messagebox.showwarning(
                 "ffmpeg not found", f"{' and '.join(missing)} not found on PATH. Downloads will fail "
                 "until ffmpeg is installed (e.g. 'winget install ffmpeg')."))
+        self.check_for_update(manual=False)
 
     # ---- layout ----
 
@@ -299,6 +315,10 @@ class App(tk.Tk):
         self.stop_btn = ttk.Button(frame, text="Stop", command=self.stop, state='disabled')
         self.stop_btn.pack(side='left', padx=6)
         ttk.Button(frame, text="Open folder", command=self.open_output).pack(side='left')
+        self.update_btn = ttk.Button(frame, text="Update yt-dlp", command=lambda: self.check_for_update(manual=True))
+        self.update_btn.pack(side='right')
+        self.version_label = ttk.Label(frame, text=f"yt-dlp {updater.installed_version()}", foreground='gray')
+        self.version_label.pack(side='right', padx=8)
 
     def build_progress(self):
         frame = ttk.LabelFrame(self, text="Progress")
@@ -369,6 +389,7 @@ class App(tk.Tk):
             else:
                 widget.config(state=state)
         self.start_btn.config(state=state)
+        self.update_btn.config(state=state)  # pip replacing yt-dlp's files mid-download could break it
         self.stop_btn.config(state='normal' if running else 'disabled')
 
     # ---- actions ----
@@ -423,7 +444,7 @@ class App(tk.Tk):
         return items
 
     def start(self):
-        if self.worker and self.worker.is_alive():
+        if self.downloading() or self.updating:
             return
         items = self.collect_items()
         if not items:
@@ -456,6 +477,68 @@ class App(tk.Tk):
         if self.worker and self.worker.is_alive():
             os._exit(0)  # Don't wait for a conversion or playlist fetch that can't be interrupted
 
+    # ---- yt-dlp updates ----
+
+    def downloading(self):
+        return bool(self.worker and self.worker.is_alive())
+
+    def check_for_update(self, manual):
+        self.update_btn.config(state='disabled')
+        threading.Thread(target=lambda: self.events.put(UpdateChecked(updater.latest_version(), manual)),
+                         daemon=True).start()
+
+    def update_checked(self, latest, manual):
+        installed = updater.installed_version()
+        if not self.downloading():
+            self.update_btn.config(state='normal')
+        if latest is None:
+            if manual:
+                messagebox.showwarning("Couldn't check for updates",
+                                       "Couldn't reach PyPI to look up the latest yt-dlp. Check your connection.")
+            return
+        if not updater.is_outdated(installed, latest):
+            if manual:
+                messagebox.showinfo("yt-dlp is up to date", f"yt-dlp {installed} is the latest version.")
+            return
+
+        notice = (f"yt-dlp is out of date: you have {installed}, the latest is {latest}. YouTube changes "
+                  "often and older versions stop working, so keep it updated to keep using the downloader.")
+        if self.downloading():
+            self.append_log(notice + " Click 'Update yt-dlp' once this run is done.")
+            return
+        if messagebox.askyesno("Update yt-dlp?", notice + "\n\nUpdate now? It takes a few seconds."):
+            self.start_update()
+        else:
+            self.append_log(notice + " Click 'Update yt-dlp' to update.")
+
+    def start_update(self):
+        self.updating = True
+        self.start_btn.config(state='disabled')
+        self.update_btn.config(state='disabled')
+        self.status.config(text="Updating yt-dlp...")
+        self.append_log("Updating yt-dlp...")
+        threading.Thread(target=lambda: self.events.put(UpdateDone(*updater.update())), daemon=True).start()
+
+    def update_done(self, ok, output):
+        self.updating = False
+        self.start_btn.config(state='normal')
+        self.update_btn.config(state='normal')
+        self.status.config(text="Idle")
+        if not ok:
+            self.append_log(f"Updating yt-dlp failed:\n{output}")
+            messagebox.showerror("Update failed", "Updating yt-dlp failed; the log shows why. You can also "
+                                 f"update it yourself with:\n\n\"{sys.executable}\" -m pip install -U yt-dlp")
+            return
+        self.append_log("yt-dlp updated. It's used from the next start of the downloader.")
+        self.version_label.config(text="yt-dlp updated, restart to use it")
+        if messagebox.askyesno("yt-dlp updated", "yt-dlp was updated. Restart the downloader now to use it?"):
+            self.restart()
+
+    def restart(self):
+        save_settings(self.current_options())
+        subprocess.Popen([sys.executable, *sys.argv])
+        self.destroy()
+
     # ---- progress ----
 
     def reset_progress(self):
@@ -487,6 +570,10 @@ class App(tk.Tk):
                     stats.bytes_done += ended.downloaded
             case AskRename(renames, reply):
                 reply.put(self.ask_rename(renames))
+            case UpdateChecked(latest, manual):
+                self.update_checked(latest, manual)
+            case UpdateDone(ok, output):
+                self.update_done(ok, output)
             case ItemDone(status):
                 stats.counts[status] += 1
             case Finished():

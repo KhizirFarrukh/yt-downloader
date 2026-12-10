@@ -38,3 +38,6 @@ failed.txt
 # Leftovers from interrupted downloads
 *.part
 *.ytdl
+
+# Tracebacks from runs without a console
+*.log

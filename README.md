@@ -32,6 +32,10 @@ pip install -r requirements.txt
 python main.py
 ```
 
+On Windows the app reopens itself without a console window (via `pythonw.exe`), so only the app's own
+window is left. Errors then go to `errors.log` next to `main.py`. Run `python main.py --console` to keep
+the console window and see errors there instead.
+
 Keep yt-dlp up to date; YouTube changes often and old versions stop working. The app checks PyPI for a
 newer yt-dlp when it starts and offers to update it for you, and the **Update yt-dlp** button does the
 same at any time. After updating it offers to restart, since the new version is only used from the next

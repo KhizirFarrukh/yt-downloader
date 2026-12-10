@@ -537,7 +537,7 @@ class App(tk.Tk):
     def restart(self):
         save_settings(self.current_options())
         subprocess.Popen([sys.executable, *sys.argv])
-        self.destroy()
+        self.after(0, self.destroy)  # Not right away: this runs from poll(), which still uses the widgets
 
     # ---- progress ----
 

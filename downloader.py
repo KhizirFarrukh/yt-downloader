@@ -25,6 +25,7 @@ DURATION_TOLERANCE = 3    # Seconds a fallback match may differ from the origina
 SEARCH_CANDIDATES = 5     # How many search results to check when looking for a fallback
 FETCH_WORKERS = 4         # URLs resolved in parallel (listing a playlist is cheap compared to downloading)
 PROGRESS_INTERVAL = 0.25  # Seconds between progress events per download
+NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)  # Don't flash a console window on Windows
 
 AUDIO_QUALITIES = ['320', '256', '192', '128']                         # kbps
 VIDEO_QUALITIES = ['best', '2160', '1440', '1080', '720', '480', '360']  # max height
@@ -147,7 +148,7 @@ def missing_tools():
 def file_duration(path):
     try:
         out = subprocess.run(['ffprobe', '-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', path],
-                             capture_output=True, text=True, timeout=30).stdout
+                             capture_output=True, text=True, timeout=30, creationflags=NO_WINDOW).stdout
         return float(out.strip())
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return None

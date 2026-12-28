@@ -107,3 +107,4 @@ all (private, mistyped or removed playlists) and invalid CSV rows are skipped an
 | `gui.py` | Tkinter interface |
 | `downloader.py` | Download engine (no UI code; reports progress through events) |
 | `updater.py` | Checks for and installs yt-dlp updates |
+| `convert.py` | Separate command-line tool that converts downloaded MP4s: to MP3 in `Music` folders, to 1080p elsewhere. Try `python convert.py --dry-run` first |

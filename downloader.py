@@ -187,6 +187,7 @@ class Job:
     other_stem: str     # Where the file would be under the other naming style
     target: Target
     lock: threading.Lock = field(default_factory=threading.Lock)  # Shared by jobs with the same stem
+    result: str = ''    # What it was downloaded as, e.g. "MP4 | 1080P"
 
 
 class SilentLogger:
@@ -227,6 +228,11 @@ def file_duration(path):
         return float(out.strip())
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return None
+
+
+def video_resolution(info):
+    # The shorter side, as YouTube labels it (a 1080x1920 Short is 1080p)
+    return min((s for s in (info.get('width'), info.get('height')) if s), default=None)
 
 
 def entry_artist(entry):
@@ -557,16 +563,14 @@ class Downloader:
         }
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}")
-        if job.target.video_tagged():
-            self.add_resolution_tag(info, job.stem)
-
-    @staticmethod
-    def add_resolution_tag(info, stem):
-        # "p" is the shorter side, as YouTube labels it (a 1080x1920 Short is 1080p)
-        sides = [s for s in (info.get('width'), info.get('height')) if s]
-        path = stem + '.mp4'
-        if sides and os.path.exists(path):
-            os.replace(path, f"{stem} [{min(sides)}p].mp4")
+        if job.target.format == 'mp3':
+            job.result = f"MP3 | {job.target.quality}kbps"
+            return
+        resolution = video_resolution(info)
+        job.result = f"MP4 | {resolution}P" if resolution else "MP4"
+        path = job.stem + '.mp4'
+        if job.target.video_tagged() and resolution and os.path.exists(path):
+            os.replace(path, f"{job.stem} [{resolution}p].mp4")
 
     def try_download(self, video_id, job):
         """Returns None on success, otherwise the error. Rate-limit errors are raised instead."""
@@ -623,7 +627,7 @@ class Downloader:
             job.target.remove_partials(job.stem)
             error = self.try_download(entry['id'], job)
         if not error:
-            return 'ok', title
+            return 'ok', f'{title} | {job.result}'
 
         if not entry.get('title'):
             # Nothing to search for; guessing would download the wrong song
@@ -634,7 +638,7 @@ class Downloader:
             return 'failed', f'{title} ({entry["id"]}): {clean_error(error)}; no alternative with the same length found'
         job.target.remove_partials(job.stem)  # Don't let the alternative "resume" the original video's partial file
         self.download(alt_id, job)
-        return 'ok', f'{title}  (unavailable, used alternative {alt_id})'
+        return 'ok', f'{title} | {job.result}  (unavailable, used alternative {alt_id})'
 
     def process(self, job):
         with job.lock:  # An MP3 and MP4 of the same name share temporary files, so they take turns

@@ -6,7 +6,7 @@ videos, YouTube Music tracks and whole playlists as MP3 or MP4.
 ## Features
 
 - MP3 (128–320 kbps) or MP4 (up to 2160p, H.264/AAC where available)
-- Paste URLs one per line, or load a CSV of playlists
+- Paste URLs one per line, or load a CSV of playlists, each with its own type (audio/video) and quality
 - Playlists are saved into a subfolder named after the playlist
 - Already-downloaded files are skipped, and interrupted downloads resume where they left off
 - File naming: `Title` or `Title - Channel`, optionally with the quality (`[320kbps]`, `[1080p]`)
@@ -44,23 +44,36 @@ start. You can also update by hand with `pip install -U yt-dlp`.
 ## Usage
 
 1. Paste one or more URLs (videos, music tracks or playlists), or click **Load CSV...**.
-2. Pick the format, quality, naming style and output folder.
+2. Pick the format and quality for the pasted URLs (CSV rows bring their own), and the naming style,
+   output folder and other options, which apply to everything.
 3. Click **Start download** (or press Ctrl+Enter).
 
 Your options are remembered in `settings.json` between runs.
 
 ### CSV format
 
-Either a plain list of URLs in the first column, or a header row with a `url` column and an optional
-`folder` column naming the subfolder of the output folder to save into. An empty `folder` uses the
-playlist's name, and `.` saves straight into the output folder. Blank rows and rows starting with `#`
-are ignored.
+A header row with a `url` column and these optional columns:
+
+| Column | Value |
+| --- | --- |
+| `folder` | Subfolder of the output folder to save into. Empty uses the playlist's name, `.` saves straight into the output folder |
+| `type` | `audio` (MP3) or `video` (MP4) |
+| `quality` | `max`, or a limit: `320kbps`, `256kbps`, `192kbps`, `128kbps` for audio; `2160p`, `1440p`, `1080p`, `720p`, `480p`, `360p` for video |
 
 ```csv
-url,folder
-https://youtube.com/playlist?list=...,Road Trip
-https://youtube.com/playlist?list=...,.
+url,folder,type,quality
+https://youtube.com/playlist?list=...,Road Trip,audio,max
+https://youtube.com/playlist?list=...,Talks,video,1080p
 ```
+
+- `max` is 320 kbps for audio and the highest available resolution for video. A video that doesn't
+  reach the limit is downloaded in the best resolution it has.
+- Rows with an invalid type or quality, or only one of the two, are skipped and logged.
+- Rows with neither use the type and quality chosen in the app. So does a CSV without a header, which
+  is read as a plain list of URLs.
+- A video that ends up in the same folder and type more than once is downloaded once, in the quality
+  listed first.
+- Blank rows and rows starting with `#` are ignored.
 
 See [playlists.example.csv](playlists.example.csv); copy it to e.g. `playlists.csv` and fill in your
 own URLs. Your own `.csv` files are ignored by git.
@@ -82,7 +95,9 @@ YouTube blocks IPs that download too much too fast. Keep parallel downloads at 1
 rate-limited, the remaining items are left for later: wait an hour or so and start again, and
 finished files are skipped.
 
-Items that failed are listed in `failed.txt` in their output folder.
+Items that failed are listed in `failed.txt` in their output folder. URLs that couldn't be fetched at
+all (private, mistyped or removed playlists) and invalid CSV rows are skipped and listed with the reason in
+`failed_urls.txt` in the output folder; the other URLs are still downloaded.
 
 ## Files
 

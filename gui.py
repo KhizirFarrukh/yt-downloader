@@ -15,8 +15,8 @@ from tkinter import filedialog, messagebox, scrolledtext, ttk
 import downloader as dl
 import updater
 from downloader import (AUDIO_QUALITIES, COOKIE_BROWSERS, VIDEO_QUALITIES, AskRename, Downloader,
-                        FileEnded, FileProcessing, FileProgress, FileStarted, Finished, ItemDone, Log,
-                        Options, Phase, Started)
+                        FileEnded, FileProcessing, FileProgress, FileStarted, Finished, Item, ItemDone,
+                        Log, Options, Phase, Started)
 
 SETTINGS_FILE = Path(__file__).with_name('settings.json')  # Remembers the options between runs
 POLL_MS = 100
@@ -198,7 +198,7 @@ class App(tk.Tk):
         self.events = queue.Queue()
         self.downloader = None
         self.worker = None
-        self.csv_items = []     # (url, folder) pairs from the loaded CSV
+        self.csv_items = []     # Items from the loaded CSV
         self.stats = Stats()
         self.inputs = []        # Widgets disabled while a download runs
         self.updating = False   # pip is installing a new yt-dlp
@@ -274,6 +274,8 @@ class App(tk.Tk):
                             command=self.update_qualities))
         add(ttk.Radiobutton(r, text="MP4 (video)", value='mp4', variable=self.format_var,
                             command=self.update_qualities), padx=12)
+        ttk.Label(r, text="for the URLs typed above; CSV rows bring their own type and quality",
+                  foreground='gray').pack(side='left')
 
         r = row(1, "Quality:")
         self.quality_box = add(ttk.Combobox(r, textvariable=self.quality_var, state='readonly', width=22))
@@ -413,7 +415,11 @@ class App(tk.Tk):
         except (OSError, UnicodeDecodeError, csv.Error) as err:
             messagebox.showerror("Couldn't read CSV", str(err))
             return
-        self.csv_label.config(text=f"{os.path.basename(path)}: {len(self.csv_items)} URL(s)")
+        invalid = [item for item in self.csv_items if item.error]
+        self.csv_label.config(text=f"{os.path.basename(path)}: {len(self.csv_items) - len(invalid)} URL(s)"
+                              + (f", {len(invalid)} invalid (see log)" if invalid else ''))
+        for item in invalid:
+            self.append_log(f"{os.path.basename(path)}: {item.url} will be skipped: {item.error}")
 
     def clear_inputs(self):
         self.urls_text.delete('1.0', 'end')
@@ -435,13 +441,8 @@ class App(tk.Tk):
 
     def collect_items(self):
         lines = self.urls_text.get('1.0', 'end').splitlines()
-        typed = [(line.strip(), None) for line in lines if line.strip() and not line.lstrip().startswith('#')]
-        seen, items = set(), []
-        for url, folder in typed + self.csv_items:
-            if (url, folder) not in seen:
-                seen.add((url, folder))
-                items.append((url, folder))
-        return items
+        typed = [Item(line.strip()) for line in lines if line.strip() and not line.lstrip().startswith('#')]
+        return list(dict.fromkeys(typed + self.csv_items))  # Without duplicates, in order
 
     def start(self):
         if self.downloading() or self.updating:

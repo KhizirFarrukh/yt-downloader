@@ -15,7 +15,7 @@ import time
 import urllib.parse
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import yt_dlp
 from yt_dlp.cookies import extract_cookies_from_browser
@@ -29,6 +29,8 @@ NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)  # Don't flash a console 
 
 AUDIO_QUALITIES = ['320', '256', '192', '128']                         # kbps
 VIDEO_QUALITIES = ['best', '2160', '1440', '1080', '720', '480', '360']  # max height
+CSV_TYPES = {'audio': 'mp3', 'video': 'mp4'}  # "type" column of the CSV -> format
+QUALITY_UNITS = {'mp3': 'kbps', 'mp4': 'p'}
 COOKIE_BROWSERS = ['firefox', 'chrome', 'edge', 'brave', 'opera', 'vivaldi', 'none']
 UNAVAILABLE_TITLES = ('[Private video]', '[Deleted video]')
 
@@ -39,7 +41,7 @@ TEMP_SUFFIXES = ('.part', '.ytdl')
 
 @dataclass
 class Options:
-    format: str = 'mp3'         # 'mp3' or 'mp4'
+    format: str = 'mp3'         # 'mp3' or 'mp4'; format and quality are for URLs that don't bring their own
     quality: str = '320'        # kbps for mp3, max height (or 'best') for mp4
     naming: str = 'title'       # 'title' or 'title_channel'
     cookies: str = 'firefox'    # Browser to borrow the YouTube login from, or 'none'
@@ -48,9 +50,75 @@ class Options:
     quality_in_name: bool = False  # "Title [320kbps].mp3" / "Title [1080p].mp4"
     metadata: bool = True       # Write title/artist/etc. tags into the file
 
+
+@dataclass(frozen=True)
+class Item:
+    """A URL to download. Without a format and quality of its own it uses the ones in Options."""
+    url: str
+    folder: str | None = None   # Subfolder of the output folder
+    format: str | None = None
+    quality: str | None = None
+    error: str | None = None    # Why its CSV row can't be used; such items are skipped
+
+
+@dataclass(frozen=True)
+class Target:
+    """What to turn a video into, and how to recognise its files on disk. A `stem` is an output path
+    without extension."""
+    format: str
+    quality: str
+    quality_in_name: bool
+
+    def __str__(self):
+        if self.format == 'mp3':
+            return f"MP3 {self.quality}kbps"
+        return "MP4 best available" if self.quality == 'best' else f"MP4 up to {self.quality}p"
+
     @property
     def ext(self):
         return '.' + self.format
+
+    def partial_exts(self):
+        # A plain .mp4 is a finished video, even next to an MP3 of the same name
+        sources = tuple(e for e in SOURCE_EXTS if e != '.mp4')
+        return sources + tuple(e + s for e in SOURCE_EXTS for s in TEMP_SUFFIXES)
+
+    def video_tagged(self):
+        # A video's resolution is only known once it's downloaded, so MP4s get their tag afterwards
+        return self.quality_in_name and self.format == 'mp4'
+
+    def name_tag(self):
+        """Quality tag that is part of the stem up front (MP3s, whose bitrate is what we encode at)."""
+        if self.quality_in_name and self.format == 'mp3':
+            return f" [{self.quality}kbps]"
+        return ''
+
+    def finished_file(self, stem):
+        """Path of the finished file for this stem, if there is one."""
+        if self.video_tagged():
+            # Any resolution up to the chosen limit counts: a lower one means that's all the video has.
+            # To upgrade, delete the old files.
+            limit = None if self.quality == 'best' else int(self.quality)
+            for path in glob.glob(glob.escape(stem) + ' [[]*p].mp4'):
+                m = re.fullmatch(r' \[(\d+)p\]\.mp4', path[len(stem):])
+                if m and (limit is None or int(m[1]) <= limit):
+                    return path
+            return None
+        return stem + self.ext if os.path.exists(stem + self.ext) else None
+
+    def is_complete(self, stem):
+        # A finished file next to a leftover source file means ffmpeg was interrupted mid-conversion
+        return self.finished_file(stem) is not None and not self.has_partials(stem)
+
+    def has_partials(self, stem):
+        return any(os.path.exists(stem + ext) for ext in self.partial_exts())
+
+    def remove_partials(self, stem):
+        for ext in self.partial_exts():
+            try:
+                os.remove(stem + ext)
+            except FileNotFoundError:
+                pass
 
 
 # Events passed to `emit`. `key` identifies the worker thread, so parallel downloads can be told apart.
@@ -117,6 +185,8 @@ class Job:
     stem: str           # Output path without extension
     output_dir: str
     other_stem: str     # Where the file would be under the other naming style
+    target: Target
+    lock: threading.Lock = field(default_factory=threading.Lock)  # Shared by jobs with the same stem
 
 
 class SilentLogger:
@@ -135,6 +205,11 @@ def is_rate_limit(err):
 def is_stale_login(err):
     # YouTube's answer to every request made with out-of-date login cookies
     return 'page needs to be reloaded' in str(err)
+
+
+def needs_login(err):
+    # yt-dlp distrusts a playlist fetched with login cookies when its page didn't load
+    return 'require authentication' in str(err)
 
 
 def clean_error(err):
@@ -158,21 +233,51 @@ def entry_artist(entry):
     return (entry.get('channel') or entry.get('uploader') or '').removesuffix(' - Topic')
 
 
+def parse_type_quality(type_, quality):
+    """Turns the CSV's "type" (audio/video) and "quality" (max, 320kbps, 1080p, ...) into a format and
+    quality as used in Options. Both empty means (None, None); anything unusable raises ValueError."""
+    if not type_ and not quality:
+        return None, None
+    fmt = CSV_TYPES.get(type_.lower())
+    if not fmt:
+        raise ValueError(f'invalid type "{type_}", use {" or ".join(CSV_TYPES)}')
+    qualities = AUDIO_QUALITIES if fmt == 'mp3' else VIDEO_QUALITIES
+    unit = QUALITY_UNITS[fmt]
+    value = quality.lower().replace(' ', '')
+    if value == 'max':
+        return fmt, qualities[0]
+    number = value.removesuffix(unit)
+    if not number.isdigit() or number not in qualities:
+        valid = ', '.join(['max'] + [q + unit for q in qualities if q.isdigit()])
+        raise ValueError(f'invalid quality "{quality}" for {type_.lower()}, use one of: {valid}')
+    return fmt, number
+
+
 def load_csv(path):
-    """Returns (url, folder) pairs. The CSV either has a header with a "url" column (and optionally
-    "folder", the subfolder of the output folder to save into), or just URLs in the first column.
-    Blank rows and rows starting with # are ignored."""
+    """Returns the CSV's Items. It either has a header with a "url" column and optionally "folder" (the
+    subfolder of the output folder to save into), "type" and "quality" (see parse_type_quality), or just
+    URLs in the first column. Blank rows and rows starting with # are ignored. Rows with an invalid type
+    or quality come back with `error` set."""
     with open(path, newline='', encoding='utf-8-sig') as f:
         rows = [r for r in csv.reader(f) if r and r[0].strip() and not r[0].strip().startswith('#')]
     if not rows:
         return []
     header = [c.strip().lower() for c in rows[0]]
     if 'url' not in header:
-        return [(r[0].strip(), None) for r in rows]
-    u = header.index('url')
-    fo = header.index('folder') if 'folder' in header else None
-    return [(r[u].strip(), (r[fo].strip() or None) if fo is not None and fo < len(r) else None)
-            for r in rows[1:] if u < len(r) and r[u].strip()]
+        return [Item(r[0].strip()) for r in rows]
+
+    items = []
+    for r in rows[1:]:
+        row = dict(zip(header, (c.strip() for c in r)))
+        if not row.get('url'):
+            continue
+        fmt = quality = error = None
+        try:
+            fmt, quality = parse_type_quality(row.get('type', ''), row.get('quality', ''))
+        except ValueError as err:
+            error = str(err)
+        items.append(Item(row['url'], row.get('folder') or None, fmt, quality, error))
+    return items
 
 
 class Downloader:
@@ -183,6 +288,7 @@ class Downloader:
         self.rate_limited = threading.Event()  # Once YouTube blocks us, the remaining items are left for later
         self.skip_cookies = threading.Event()  # Set once the browser's YouTube login turns out to be stale
         self._lock = threading.Lock()
+        self.failed_urls = []                  # "url  (reason)" for URLs that were skipped
         self._local = threading.local()        # Per-thread time of the last progress event
 
     def stop(self):
@@ -225,14 +331,17 @@ class Downloader:
                  "to be reloaded\"), so the rest is downloaded without it. To use it again, open YouTube in "
                  f"{self.opts.cookies}, check you're still logged in, play a video, then close the browser.")
 
-    def format_opts(self):
+    def target_for(self, item):
+        return Target(item.format or self.opts.format, item.quality or self.opts.quality, self.opts.quality_in_name)
+
+    def format_opts(self, target):
         postprocessors = []
-        if self.opts.format == 'mp3':
+        if target.format == 'mp3':
             opts = {'format': 'bestaudio/best'}
             postprocessors.append({'key': 'FFmpegExtractAudio', 'preferredcodec': 'mp3',
-                                   'preferredquality': self.opts.quality})
+                                   'preferredquality': target.quality})
         else:
-            res = 'res' if self.opts.quality == 'best' else f'res:{self.opts.quality}'
+            res = 'res' if target.quality == 'best' else f'res:{target.quality}'
             opts = {
                 'format': 'bv*+ba/b',
                 # Highest resolution up to the limit, then H.264 + AAC where available so the .mp4
@@ -244,48 +353,7 @@ class Downloader:
             postprocessors.append({'key': 'FFmpegMetadata', 'add_metadata': True})
         return {**opts, 'postprocessors': postprocessors}
 
-    # ---- naming / files on disk ----
-
-    def partial_exts(self):
-        sources = tuple(e for e in SOURCE_EXTS if e != self.opts.ext)  # The finished file isn't a leftover
-        return sources + tuple(e + s for e in SOURCE_EXTS for s in TEMP_SUFFIXES)
-
-    def video_tagged(self):
-        # A video's resolution is only known once it's downloaded, so MP4s get their tag afterwards
-        return self.opts.quality_in_name and self.opts.format == 'mp4'
-
-    def name_tag(self):
-        """Quality tag that is part of the stem up front (MP3s, whose bitrate is what we encode at)."""
-        if self.opts.quality_in_name and self.opts.format == 'mp3':
-            return f" [{self.opts.quality}kbps]"
-        return ''
-
-    def finished_file(self, stem):
-        """Path of the finished file for this stem, if there is one."""
-        if self.video_tagged():
-            # Any resolution up to the chosen limit counts: a lower one means that's all the video has.
-            # To upgrade, delete the old files.
-            limit = None if self.opts.quality == 'best' else int(self.opts.quality)
-            for path in glob.glob(glob.escape(stem) + ' [[]*p].mp4'):
-                m = re.fullmatch(r' \[(\d+)p\]\.mp4', path[len(stem):])
-                if m and (limit is None or int(m[1]) <= limit):
-                    return path
-            return None
-        return stem + self.opts.ext if os.path.exists(stem + self.opts.ext) else None
-
-    def is_complete(self, stem):
-        # A finished file next to a leftover source file means ffmpeg was interrupted mid-conversion
-        return self.finished_file(stem) is not None and not self.has_partials(stem)
-
-    def has_partials(self, stem):
-        return any(os.path.exists(stem + ext) for ext in self.partial_exts())
-
-    def remove_partials(self, stem):
-        for ext in self.partial_exts():
-            try:
-                os.remove(stem + ext)
-            except FileNotFoundError:
-                pass
+    # ---- naming ----
 
     def base_name(self, entry, naming=None):
         """File name (before sanitising) for a naming style (the chosen one by default):
@@ -296,16 +364,17 @@ class Downloader:
             return f"{title} - {artist}"
         return title
 
-    def assign_stems(self, entries, output_dir, naming=None):
+    def assign_stems(self, entries, targets, output_dir, naming=None):
         """Gives every entry of one folder its own output path (without extension), following the
         naming style so already-downloaded files are recognised. Different videos sharing a name
-        (covers, remixes, re-uploads) get the artist, or failing that the video ID, appended."""
+        (covers, remixes, re-uploads) get the artist, or failing that the video ID, appended.
+        `targets` maps video IDs to Targets, which all have the same format."""
         naming = naming or self.opts.naming
-        ext = self.opts.ext
+        ext = targets[entries[0]['id']].ext
         outtmpl = os.path.join(output_dir, '%(title)s.%(ext)s')
         with yt_dlp.YoutubeDL({**self.base_opts(), 'outtmpl': outtmpl}) as ydl:
             def stem_for(entry, name):
-                info = {'id': entry['id'], 'title': name + self.name_tag(), 'ext': ext[1:]}
+                info = {'id': entry['id'], 'title': name + targets[entry['id']].name_tag(), 'ext': ext[1:]}
                 return os.path.splitext(ydl.prepare_filename(info))[0]
 
             groups = defaultdict(list)
@@ -341,65 +410,98 @@ class Downloader:
 
     # ---- resolving URLs ----
 
-    def fetch(self, url):
+    def fetch(self, url, cookies=True):
         """Returns (playlist title or None, entries). A single video comes back as a one-entry list."""
-        with yt_dlp.YoutubeDL({**self.base_opts(), 'extract_flat': 'in_playlist'}) as ydl:
+        opts = {**self.base_opts(), 'extract_flat': 'in_playlist'}
+        if not cookies:
+            opts['cookiesfrombrowser'] = None
+        with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False)
         if 'entries' in info:
             return info.get('title'), [e for e in info['entries'] or [] if e]
         return None, [info]
 
-    def resolve(self, url, folder):
-        """Returns (output_dir, entries) for one URL. A playlist goes into a subfolder named after it,
-        a single video into the output folder itself, unless `folder` says otherwise."""
+    def fetch_with_fallback(self, url):
+        try:
+            return self.fetch(url)
+        except DownloadError as err:
+            if not (needs_login(err) and self.uses_cookies()):
+                raise
+        # Usually the browser's login is out of date; a public playlist loads fine without it
+        return self.fetch(url, cookies=False)
+
+    def url_failed(self, url, err):
+        """Notes a URL that can't be used; the run carries on with the other URLs."""
+        if needs_login(err):
+            reason = f"needs a working YouTube login: it's private, or your login in {self.opts.cookies} is out of date"
+        else:
+            reason = clean_error(err)
+        with self._lock:
+            self.failed_urls.append(f"{url}  ({reason})")
+        self.log(f"Skipped {url}: {reason}")
+
+    def resolve(self, item):
+        """Returns (output_dir, entries) for one Item. A playlist goes into a subfolder named after it,
+        a single video into the output folder itself, unless the item's folder says otherwise."""
+        url = item.url
+        if item.error:
+            self.url_failed(url, item.error)
+            return None, []
         if self.halted():
             return None, []
         try:
-            playlist_title, entries = self.fetch(url)
-        except DownloadError as err:
-            if is_rate_limit(err):
+            playlist_title, entries = self.fetch_with_fallback(url)
+        except Exception as err:  # Whatever goes wrong with one URL, the others still get downloaded
+            if isinstance(err, DownloadError) and is_rate_limit(err):
                 self.rate_limited.set()
-            self.log(f"Couldn't fetch {url}: {clean_error(err)}")
+            self.url_failed(url, err)
             return None, []
-        sub = folder or (sanitize_filename(playlist_title).strip() if playlist_title else '')
+        sub = item.folder or (sanitize_filename(playlist_title).strip() if playlist_title else '')
         output_dir = os.path.normpath(os.path.join(self.opts.output, sub))
         if playlist_title:
-            self.log(f'Playlist "{playlist_title}": {len(entries)} items -> {output_dir}')
+            self.log(f'Playlist "{playlist_title}": {len(entries)} items -> {output_dir} ({self.target_for(item)})')
         else:
-            self.log(f"Video: {entries[0].get('title') or url}")
+            self.log(f"Video: {entries[0].get('title') or url} ({self.target_for(item)})")
         return output_dir, entries
 
     def plan(self, items):
-        """Resolves all URLs and returns the jobs. Entries are grouped per output folder first, so the
-        same video listed twice is downloaded once and unrelated videos never fight over one file name."""
+        """Resolves all Items and returns the jobs. Entries are grouped per output folder and format first,
+        so the same video listed twice is downloaded once (in the quality listed first) and unrelated
+        videos never fight over one file name."""
         with ThreadPoolExecutor(max_workers=FETCH_WORKERS) as pool:
-            resolved = list(pool.map(lambda item: self.resolve(*item), items))
+            resolved = list(pool.map(self.resolve, items))
 
-        by_dir = defaultdict(dict)  # output_dir -> {video id: entry}, in listing order
-        for output_dir, entries in resolved:
+        groups = defaultdict(dict)  # (output_dir, format) -> {video id: (entry, target)}, in listing order
+        for item, (output_dir, entries) in zip(items, resolved):
+            target = self.target_for(item)
             for entry in entries:
-                by_dir[output_dir].setdefault(entry['id'], entry)
+                groups[output_dir, target.format].setdefault(entry['id'], (entry, target))
 
         other_naming = 'title' if self.opts.naming == 'title_channel' else 'title_channel'
+        locks = defaultdict(threading.Lock)
         jobs = []
-        for output_dir, entries in by_dir.items():
+        for (output_dir, _), group in groups.items():
             os.makedirs(output_dir, exist_ok=True)
-            stems = self.assign_stems(list(entries.values()), output_dir)
-            other = self.assign_stems(list(entries.values()), output_dir, other_naming)
-            jobs += [Job(e, stems[e['id']], output_dir, other[e['id']]) for e in entries.values()]
+            entries = [entry for entry, _ in group.values()]
+            targets = {video_id: target for video_id, (_, target) in group.items()}
+            stems = self.assign_stems(entries, targets, output_dir)
+            other = self.assign_stems(entries, targets, output_dir, other_naming)
+            jobs += [Job(e, stems[e['id']], output_dir, other[e['id']], targets[e['id']],
+                         locks[stems[e['id']].lower()]) for e in entries]
         return jobs
 
     def find_renames(self, jobs):
         """Missing files that were already downloaded under the other naming style, as
-        (new stem, old path, new path)."""
-        taken = {job.stem.lower() for job in jobs}  # Files that belong to another video under the new naming
+        (job, old path, new path)."""
+        # Files that belong to another video under the new naming
+        taken = {(job.target.format, job.stem.lower()) for job in jobs}
         renames = []
         for job in jobs:
-            old = job.other_stem
-            if old.lower() in taken or self.is_complete(job.stem) or not self.is_complete(old):
+            old, target = job.other_stem, job.target
+            if (target.format, old.lower()) in taken or target.is_complete(job.stem) or not target.is_complete(old):
                 continue
-            path = self.finished_file(old)
-            renames.append((job.stem, path, job.stem + path[len(old):]))  # Keeps a " [1080p].mp4" tag
+            path = target.finished_file(old)
+            renames.append((job, path, job.stem + path[len(old):]))  # Keeps a " [1080p].mp4" tag
         return renames
 
     def offer_renames(self, jobs):
@@ -419,9 +521,9 @@ class Downloader:
         if not answer:
             return
         done = 0
-        for stem, old, new in renames:
+        for job, old, new in renames:
             try:
-                self.remove_partials(stem)  # An unfinished download under the new name is no longer needed
+                job.target.remove_partials(job.stem)  # An unfinished download under the new name is no longer needed
                 os.rename(old, new)
                 done += 1
             except OSError as err:
@@ -444,19 +546,19 @@ class Downloader:
                                        d.get('total_bytes') or d.get('total_bytes_estimate'),
                                        d.get('speed'), d.get('eta')))
 
-    def download(self, video_id, stem):
+    def download(self, video_id, job):
         opts = {
             **self.base_opts(),
-            **self.format_opts(),
-            'outtmpl': stem.replace('%', '%%') + '.%(ext)s',
+            **self.format_opts(job.target),
+            'outtmpl': job.stem.replace('%', '%%') + '.%(ext)s',
             'progress_hooks': [self.progress_hook],
             'sleep_interval': 1,       # Small random pause before each download to avoid getting rate-limited
             'max_sleep_interval': 3,
         }
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}")
-        if self.video_tagged():
-            self.add_resolution_tag(info, stem)
+        if job.target.video_tagged():
+            self.add_resolution_tag(info, job.stem)
 
     @staticmethod
     def add_resolution_tag(info, stem):
@@ -466,18 +568,18 @@ class Downloader:
         if sides and os.path.exists(path):
             os.replace(path, f"{stem} [{min(sides)}p].mp4")
 
-    def try_download(self, video_id, stem):
+    def try_download(self, video_id, job):
         """Returns None on success, otherwise the error. Rate-limit errors are raised instead."""
         with_cookies = self.uses_cookies()
         try:
-            self.download(video_id, stem)
+            self.download(video_id, job)
             return None
         except DownloadError as err:
             if is_rate_limit(err):
                 raise
             if with_cookies and is_stale_login(err):
                 self.drop_cookies()
-                return self.try_download(video_id, stem)
+                return self.try_download(video_id, job)
             return err
 
     def find_alternative(self, entry):
@@ -512,13 +614,14 @@ class Downloader:
                         return cand['id']
         return None
 
-    def download_with_fallback(self, entry, stem, title):
-        error = self.try_download(entry['id'], stem)
-        if error and self.has_partials(stem):
+    def download_with_fallback(self, job, title):
+        entry = job.entry
+        error = self.try_download(entry['id'], job)
+        if error and job.target.has_partials(job.stem):
             # Leftovers from an interrupted run (e.g. a finished .part that couldn't be renamed, which
             # makes resuming fail with HTTP 416, or a corrupt .webm). Start this one from scratch.
-            self.remove_partials(stem)
-            error = self.try_download(entry['id'], stem)
+            job.target.remove_partials(job.stem)
+            error = self.try_download(entry['id'], job)
         if not error:
             return 'ok', title
 
@@ -529,16 +632,20 @@ class Downloader:
         alt_id = self.find_alternative(entry)
         if not alt_id:
             return 'failed', f'{title} ({entry["id"]}): {clean_error(error)}; no alternative with the same length found'
-        self.remove_partials(stem)  # Don't let the alternative "resume" the original video's partial file
-        self.download(alt_id, stem)
+        job.target.remove_partials(job.stem)  # Don't let the alternative "resume" the original video's partial file
+        self.download(alt_id, job)
         return 'ok', f'{title}  (unavailable, used alternative {alt_id})'
 
     def process(self, job):
+        with job.lock:  # An MP3 and MP4 of the same name share temporary files, so they take turns
+            return self._process(job)
+
+    def _process(self, job):
         entry = job.entry
         title = entry.get('title') or entry['id']
         if title in UNAVAILABLE_TITLES:
             return 'failed', f'{title} ({entry["id"]})'
-        if self.is_complete(job.stem):
+        if job.target.is_complete(job.stem):
             return 'skipped', title
         if self.halted():
             return 'pending', title
@@ -546,7 +653,7 @@ class Downloader:
         key = threading.current_thread().name
         self.emit(FileStarted(key, title))
         try:
-            return self.download_with_fallback(entry, job.stem, title)
+            return self.download_with_fallback(job, title)
         except DownloadCancelled:
             return 'pending', title
         except DownloadError as err:
@@ -570,8 +677,18 @@ class Downloader:
                      "Close that browser and try again, pick another browser under Cookies, or choose 'none'.")
             return False
 
+    def write_failed_urls(self):
+        path = os.path.join(self.opts.output, 'failed_urls.txt')
+        try:
+            os.makedirs(self.opts.output, exist_ok=True)
+            with open(path, 'w', encoding='utf-8') as f:
+                f.write('\n'.join(self.failed_urls))
+            self.log(f"{len(self.failed_urls)} URL(s) were skipped; listed with the reason in {path}")
+        except OSError as err:
+            self.log(f"Couldn't write {path}: {err}")
+
     def run(self, items):
-        """Downloads everything behind `items` ((url, folder) pairs). Blocks until done or stopped."""
+        """Downloads everything behind `items` (Items). Blocks until done or stopped."""
         try:
             if self.check_cookies():
                 self._run(items)
@@ -581,8 +698,10 @@ class Downloader:
     def _run(self, items):
         self.emit(Phase(f"Fetching {len(items)} URL(s)..."))
         jobs = self.plan(items)
+        if self.failed_urls:
+            self.write_failed_urls()
         self.offer_renames(jobs)
-        to_download = sum(not self.is_complete(job.stem) for job in jobs)
+        to_download = sum(not job.target.is_complete(job.stem) for job in jobs)
         self.log(f"\n{len(jobs)} item(s) in total, {len(jobs) - to_download} already downloaded, "
                  f"{to_download} to download.\n")
         self.emit(Started(len(jobs), to_download))
@@ -611,7 +730,8 @@ class Downloader:
             self.log(f"Failed items listed in {path}")
 
         self.log(f"\nDownloaded: {counts['ok']}, already had: {counts['skipped']}, failed: {counts['failed']}"
-                 + (f", left for later: {counts['pending']}" if counts['pending'] else ''))
+                 + (f", left for later: {counts['pending']}" if counts['pending'] else '')
+                 + (f", URLs skipped: {len(self.failed_urls)}" if self.failed_urls else ''))
         if self.rate_limited.is_set():
             self.log("YouTube rate-limited this IP, so the rest was left for later. Wait a while (an hour or so) "
                      "and start again; finished files are skipped. If it keeps happening, use fewer parallel "

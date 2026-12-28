@@ -1,9 +1,13 @@
 # Copy this file (e.g. to playlists.csv) and load it with "Load CSV..." in the app.
 # "url" is required. "folder" is optional: the subfolder of the output folder to save into.
 # Leave it empty to use the playlist's name, or use . to save straight into the output folder.
+# "type" is audio or video. "quality" is max, or a limit:
+#   audio: 320kbps 256kbps 192kbps 128kbps
+#   video: 2160p 1440p 1080p 720p 480p 360p
+# Rows with an invalid type or quality are skipped. Leave both empty to use the ones chosen in the app.
 # Rows starting with # and blank rows are ignored.
-url,folder
-https://www.youtube.com/playlist?list=PLxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx,Road Trip
-https://www.youtube.com/playlist?list=PLyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy,
-https://www.youtube.com/watch?v=xxxxxxxxxxx,.
-https://music.youtube.com/watch?v=yyyyyyyyyyy,Singles
+url,folder,type,quality
+https://www.youtube.com/playlist?list=PLxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx,Road Trip,audio,max
+https://www.youtube.com/playlist?list=PLyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy,,video,1080p
+https://www.youtube.com/watch?v=xxxxxxxxxxx,.,video,max
+https://music.youtube.com/watch?v=yyyyyyyyyyy,Singles,audio,192kbps
